@@ -1,0 +1,31 @@
+name: CI
+
+# Runs on every push and pull request. Guards the git auto-update mechanism:
+# the agent pulls new commits and self-restarts, so a broken commit reaching
+# `main` would take the fleet down. This pipeline catches compile errors and
+# logic regressions before that happens.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt   # runtime deps (imported at module load)
+          pip install pytest
+
+      - name: Syntax / compile check
+        run: python -m compileall -q sentinel_agent.py sentinel_agent_init.py checks/
+
+      - name: Unit tests
+        run: python -m pytest tests/ -q --tb=short
