@@ -1,0 +1,154 @@
+"""Systemd service and mountpoint checks."""
+import os, subprocess, threading, time
+
+from checks import register_check, norm_severity
+
+# Result of a mount point test that is still running. Keyed by path.
+#
+# The test runs in a thread because `os.path.ismount` calls `stat()`, which on
+# a hung network mount blocks in an uninterruptible system call. Without this
+# a hung mount would not only report nothing, it would block the thread that
+# runs the checks, and with it every other check.
+#
+# A hung thread CANNOT be stopped — the call is uninterruptible. So it is
+# remembered and while it runs no new test for the same path is started;
+# otherwise one more would pile up every cycle.
+_MOUNT_TESTS = {}
+
+
+def _run_mount_test(path):
+    """Start a mount test in a thread (or return the one already running)."""
+    rec = _MOUNT_TESTS.get(path)
+    if rec is not None:
+        return rec
+    state = {"done": False, "mounted": False}
+
+    def _test():
+        try:
+            state["mounted"] = os.path.ismount(path)
+        except OSError:
+            state["mounted"] = False
+        state["done"] = True
+
+    thread = threading.Thread(target=_test, name="mount-%s" % path, daemon=True)
+    rec = {"thread": thread, "state": state, "since": time.monotonic()}
+    _MOUNT_TESTS[path] = rec
+    thread.start()
+    return rec
+
+
+def _mount_result(path, timeout):
+    """True mounted, False not mounted, None no answer within the limit.
+
+    None means a hung mount. For users that is worse than a missing mount,
+    because it freezes their work instead of failing with an error.
+    The limit counts from the start of the test: when check_mounts starts the
+    tests of all mounts at once, the whole check takes at most `timeout`, not
+    `timeout` per hung mount. A test hanging from earlier is not waited for.
+    """
+    rec = _run_mount_test(path)
+    remaining = timeout - (time.monotonic() - rec["since"])
+    if remaining > 0:
+        rec["thread"].join(remaining)
+    if not rec["state"]["done"]:
+        return None
+    _MOUNT_TESTS.pop(path, None)
+    return rec["state"]["mounted"]
+
+
+class ServicesChecks:
+    @register_check(10)
+    def check_services(self):
+        events = []
+        services = self.config.get('checks', {}).get('services', [])
+        if not services:
+            return events
+        
+        confirm_threshold = self.config.get('checks', {}).get('service_confirm_count', 2)
+        for svc in services:
+            name = svc['name']
+            severity = norm_severity(svc.get('severity'), 'CRITICAL')
+            state_key = f"service:{name}"
+
+            result = subprocess.run(
+                ["systemctl", "is-active", name],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=10
+            )
+            state = result.stdout.strip()
+            # A transient state (a oneshot service started by a timer is
+            # "activating" for a moment) is not an outage. BUT a service in a
+            # crash/restart loop stays in "activating (auto-restart)" forever —
+            # if the transient state were always ignored, a real outage would
+            # vanish. So only transient_limit checks in a row are tolerated.
+            trans_key = f"transient:{name}"
+            if state in ("activating", "deactivating", "reloading", "refreshing"):
+                self.flap_counts[trans_key] = self.flap_counts.get(trans_key, 0) + 1
+                limit = int(svc.get('transient_limit',
+                            self.config.get('checks', {}).get('service_transient_limit', 5)))
+                if self.flap_counts[trans_key] < limit:
+                    continue
+            else:
+                self.flap_counts[trans_key] = 0
+            current_status = severity if state not in ["active", "inactive"] else "OK"
+
+            svc_threshold = svc.get('confirm_count', confirm_threshold)
+            if current_status != "OK":
+                self.flap_counts[state_key] = self.flap_counts.get(state_key, 0) + 1
+                if self.flap_counts[state_key] < svc_threshold:
+                    continue
+            else:
+                self.flap_counts[state_key] = 0
+
+            msg = f"Systemd service '{name}' shifted to unexpected state: {state}." if current_status != "OK" else f"Service '{name}' is back to normal configuration matrix."
+
+            if self.should_report(state_key, msg):
+                events.append({
+                    "plugin": "agent_services_monitor",
+                    "target": name,
+                    "status": current_status,
+                    "message": msg
+                })
+        return events
+
+    @register_check(20)
+    def check_mounts(self):
+        events = []
+        mounts = self.config.get('checks', {}).get('mounts', [])
+        if not mounts:
+            return events
+
+        # 5 s was not enough: network mounts under load answer slower and were
+        # reported as hung. Tests of all mounts run concurrently, so the whole
+        # check takes at most this limit.
+        timeout = float(self.config.get('checks', {}).get('mount_timeout_seconds', 30))
+        for mnt in mounts:
+            _run_mount_test(mnt['path'])
+
+        for mnt in mounts:
+            path = mnt['path']
+            severity = norm_severity(mnt.get('severity'), 'CRITICAL')
+            state_key = f"mount:{path}"
+
+            result = _mount_result(path, timeout)
+
+            if result is None:
+                # The mount is present but does not answer. Reported separately
+                # from a missing mount: cause and remedy differ.
+                current_status = severity
+                msg = (f"Storage path '{path}' did not respond within {timeout:g}s "
+                       f"— mount is present but hung.")
+            elif not result:
+                current_status = severity
+                msg = f"Storage path '{path}' is missing or detached from file system matrix."
+            else:
+                current_status = "OK"
+                msg = f"Storage path '{path}' re-attached successfully."
+
+            if self.should_report(state_key, msg):
+                events.append({
+                    "plugin": "agent_mounts_monitor",
+                    "target": path,
+                    "status": current_status,
+                    "message": msg
+                })
+        return events
