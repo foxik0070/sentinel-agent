@@ -1,0 +1,399 @@
+"""Protection of the agent itself: somebody with root on the machine would first blind or change the agent.
+
+  agent_self_integrity  the files of the agent package differ from what the package installed (rpm -V / dpkg --verify)
+  agent_self_config     the agent configuration changed, or is readable/writable by others
+  agent_self_unit       the systemd unit lost its protection (RefuseManualStop, watchdog) or got a drop-in
+  agent_self_restart    the agent was stopped uncleanly (crash, SIGKILL, power loss) before this start
+
+Each runs at most once an hour (restart: once per start). Everything is read-only. Messages carry NO values from the
+configuration, only the names of keys that changed.
+"""
+import hashlib
+import json
+import os
+import re
+import subprocess
+import time
+
+import yaml
+
+from checks import register_check
+
+PACKAGE = "sentinel-agent"
+UNIT = "sentinel-agent.service"
+HOUR = 3600
+# Programs whose presence at the moment of the stop means "a package manager is working" (an upgrade restarts the agent).
+# `packagekitd` and `unattended-upgr` are left out on purpose: both stay resident on Debian and Ubuntu, so they would make every
+# manual restart look like an upgrade; a real upgrade through them runs dpkg, apt or rpm anyway.
+PACKAGE_MANAGERS = {"dpkg", "apt", "apt-get", "aptitude", "dnf", "yum", "rpm", "zypper"}
+SHOW_CHANGE_FOR = 24 * HOUR          # a change stays visible for a day, then the finding closes
+# A changed config is reported for an hour only: the deployment tool that wrote it is usually the cause, and every cycle that
+# still says WARNING re-opens the finding a person has just closed. An hour is enough for it to be seen and for the change to
+# be recognised as one's own; a change nobody expected is still caught (the notification goes out when it first appears).
+SHOW_CONFIG_CHANGE_FOR = 1 * HOUR
+
+# rpm -V:   "S.5....T.  c /etc/x"  /  "missing   c /etc/x"          dpkg --verify:  "??5?????? c /etc/x"
+_VERIFY_LINE = re.compile(r"^(?P<flags>missing|\S{9})\s+(?:(?P<attr>[cdglr])\s+)?(?P<path>/.*)$")
+# Content of the package files only: digest (5), size (S), link target (L), or a file that is gone. Mode and
+# owner of a directory are changed by the package's own post-install script and are not tampering.
+_CONTENT_FLAGS = ("5", "S", "L")
+
+
+def parse_verify(output):
+    """Files whose CONTENT differs from the package, from the output of rpm -V or dpkg --verify.
+    Configuration files, documentation, byte-code caches and mode/owner-only differences are left out."""
+    bad = []
+    for line in (output or "").splitlines():
+        m = _VERIFY_LINE.match(line.strip())
+        if not m:
+            continue
+        path, attr, flags = m.group("path"), m.group("attr") or "", m.group("flags")
+        if attr in ("c", "d", "g") or "__pycache__" in path or path.endswith(".pyc"):
+            continue
+        if flags == "missing" or any(f in flags for f in _CONTENT_FLAGS):
+            bad.append(path)
+    return bad
+
+
+def verify_package(os_family, run=subprocess.run):
+    """Modified files of the agent package, or None when this machine cannot tell (not installed from a package)."""
+    try:
+        if os_family == "rhel":
+            if run(["rpm", "-q", PACKAGE], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20).returncode:
+                return None
+            p = run(["rpm", "-V", "--nomtime", PACKAGE], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    universal_newlines=True, timeout=60)
+        elif os_family == "debian":
+            if run(["dpkg", "-s", PACKAGE], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20).returncode:
+                return None
+            p = run(["dpkg", "--verify", PACKAGE], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    universal_newlines=True, timeout=60)
+        else:
+            return None
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return parse_verify(p.stdout)
+
+
+def config_fingerprint(path):
+    """{leaf key path: hash of its value}, never the values. Secrets must not end up on the disk a second time."""
+    try:
+        with open(path, "r") as f:
+            data = yaml.safe_load(f) or {}
+    except (OSError, yaml.YAMLError):
+        return None
+    out = {}
+
+    def walk(node, prefix, depth=0):
+        if isinstance(node, dict) and depth < 20:
+            for k, v in node.items():
+                walk(v, f"{prefix}.{k}" if prefix else str(k), depth + 1)
+        else:
+            try:
+                raw = json.dumps(node, sort_keys=True, default=str)
+            except (ValueError, TypeError, RecursionError):
+                raw = "unhashable"            # a circular YAML reference or a key that cannot be sorted: still a stable value
+            out[prefix] = hashlib.sha256(raw.encode()).hexdigest()[:16]
+    try:
+        walk(data, "")
+    except RecursionError:
+        return None
+    return out
+
+
+def diff_keys(old, new):
+    """Names of the keys that were added, removed or changed."""
+    keys = set(old) | set(new)
+    return sorted(k for k in keys if old.get(k) != new.get(k))
+
+
+def parse_show(output):
+    d = {}
+    for line in (output or "").splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            d[k.strip()] = v.strip()
+    return d
+
+
+def unit_problems(props, allowed_dropins=(), allowed_unit_paths=()):
+    """What is wrong with the unit, from `systemctl show` properties."""
+    out = []
+    if props.get("LoadState") not in (None, "loaded"):
+        return out
+    if props.get("ActiveState") not in (None, "active", "activating", "reloading"):
+        # Not running: this process is not that service (a reporter built on the agent code, such as Overwatch, or a
+        # manual run). A stopped unit has no watchdog value to judge.
+        return out
+    frag = props.get("FragmentPath", "")
+    if frag and frag not in set(allowed_unit_paths) and not frag.startswith(("/usr/lib/systemd/system/", "/lib/systemd/system/")):
+        out.append(f"the unit is not the packaged one ({frag})")
+    if props.get("RefuseManualStop", "yes") != "yes":
+        out.append("RefuseManualStop is off")
+    wd = props.get("WatchdogUSec", "")
+    if wd in ("0", "infinity", "0us"):
+        out.append("the watchdog is off")
+    drop = [p for p in props.get("DropInPaths", "").split() if p and p not in set(allowed_dropins)]
+    if drop:
+        out.append("drop-in: " + ", ".join(drop))
+    return out
+
+
+class SelfProtectChecks:
+    def _sp_cfg(self, key):
+        c = (self.config.get("checks", {}) or {}).get("agent_protect", {}) or {}
+        if key in ("allowed_dropins", "allowed_unit_paths"):
+            return c.get(key) or []
+        return c.get(key, True)
+
+    def _sp_due(self, name, every=HOUR):
+        last = getattr(self, "_sp_last", None)
+        if last is None:
+            last = self._sp_last = {}
+        now = time.monotonic()
+        if name in last and now - last[name] < every:
+            return False
+        last[name] = now
+        return True
+
+    def _sp_dir(self):
+        return os.path.dirname(self.config.get("agent_core", {}).get("state_file", "/var/lib/sentinel/state.json")) or "."
+
+    def _sp_load(self, name):
+        try:
+            with open(os.path.join(self._sp_dir(), name)) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return {}
+
+    def _sp_save(self, name, data):
+        d = self._sp_dir()
+        try:
+            os.makedirs(d, mode=0o700, exist_ok=True)
+            tmp = os.path.join(d, name + ".tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                json.dump(data, f)
+            os.replace(tmp, os.path.join(d, name))
+        except OSError:
+            pass
+
+    # ── A9 ───────────────────────────────────────────────────────────────────────
+    @register_check(400)
+    def check_agent_integrity(self):
+        if not self._sp_cfg("integrity") or not self._sp_due("integrity"):
+            return []
+        bad = verify_package(getattr(self, "os_family", ""))
+        if bad is None:
+            return []
+        if bad:
+            msg = ("Files of the agent package were changed outside the package manager (%d): %s%s. "
+                   "Reinstall the package and look for the cause." % (len(bad), ", ".join(bad[:8]), " ..." if len(bad) > 8 else ""))
+            status = "CRITICAL"
+        else:
+            msg, status = "Agent package files match what the package installed.", "OK"
+        if self.should_report("selfprotect:integrity", msg):
+            return [{"plugin": "agent_self_integrity", "target": "files", "status": status, "message": msg}]
+        return []
+
+    # ── A10 ──────────────────────────────────────────────────────────────────────
+    @register_check(410)
+    def check_agent_config(self):
+        if not self._sp_cfg("config") or not self._sp_due("config"):
+            return []
+        from sentinel_agent import CONFIG_FILE
+        events = []
+        fp = config_fingerprint(CONFIG_FILE)
+        state = self._sp_load("agent_self.json")
+        base, changed_at, changed = state.get("config"), state.get("config_changed_at", 0), state.get("config_changed", [])
+        now = time.time()
+        if fp is not None:
+            if base is None:
+                state["config"] = fp
+            elif fp != base:
+                state.update(config=fp, config_changed_at=now, config_changed=diff_keys(base, fp)[:30])
+                changed_at, changed = now, state["config_changed"]
+            self._sp_save("agent_self.json", state)
+        if changed_at and now - changed_at < SHOW_CONFIG_CHANGE_FOR:
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(changed_at))
+            msg = ("The agent configuration changed at %s (keys: %s). Check that the change was made by you or your "
+                   "automation; values are not reported." % (when, ", ".join(changed[:12]) + (" ..." if len(changed) > 12 else "")))
+            status = "WARNING"
+        else:
+            msg, status = "The agent configuration is unchanged.", "OK"
+        if self.should_report("selfprotect:config", msg):
+            events.append({"plugin": "agent_self_config", "target": "changes", "status": status, "message": msg})
+        try:
+            mode = os.stat(CONFIG_FILE).st_mode & 0o777
+        except OSError:
+            mode = None
+        bad_mode = mode is not None and mode & 0o027
+        msg = ("The agent configuration %s has mode %04o: it holds the token and must not be readable by other users "
+               "(chmod 600)." % (CONFIG_FILE, mode)) if bad_mode else "The agent configuration has safe permissions."
+        if self.should_report("selfprotect:config_mode", msg):
+            events.append({"plugin": "agent_self_config", "target": "permissions",
+                           "status": "WARNING" if bad_mode else "OK", "message": msg})
+        return events
+
+    # ── A11 ──────────────────────────────────────────────────────────────────────
+    @register_check(420)
+    def check_agent_unit(self):
+        if not self._sp_cfg("unit") or not self._sp_due("unit"):
+            return []
+        if getattr(self, "kind", None):
+            # A reporter built on this code (kind=overwatch) has its own unit and judges nothing here. It still says OK once,
+            # so that a warning raised before it was recognised as a reporter (or by an older version) does not stay open for good.
+            if self.should_report("selfprotect:unit", "The agent's systemd unit is as packaged."):
+                return [{"plugin": "agent_self_unit", "target": "unit", "status": "OK", "message": "The agent's systemd unit is as packaged."}]
+            return []
+        try:
+            p = subprocess.run(["systemctl", "show", UNIT, "-p", "LoadState", "-p", "ActiveState", "-p", "FragmentPath",
+                                "-p", "DropInPaths", "-p", "RefuseManualStop", "-p", "WatchdogUSec"], stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, universal_newlines=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            return []
+        probs = unit_problems(parse_show(p.stdout), self._sp_cfg("allowed_dropins"), self._sp_cfg("allowed_unit_paths"))
+        if probs:
+            msg = "The agent's systemd unit has lost protection or was changed: %s." % "; ".join(probs)
+            status = "WARNING"
+        else:
+            msg, status = "The agent's systemd unit is as packaged.", "OK"
+        if self.should_report("selfprotect:unit", msg):
+            return [{"plugin": "agent_self_unit", "target": "unit", "status": status, "message": msg}]
+        return []
+
+    # ── A12 ──────────────────────────────────────────────────────────────────────
+    @staticmethod
+    def _sp_package_manager_running(proc="/proc"):
+        """True when a package manager process exists: the stop then belongs to an upgrade."""
+        try:
+            for pid in os.listdir(proc):
+                if not pid.isdigit():
+                    continue
+                try:
+                    with open(os.path.join(proc, pid, "comm")) as f:
+                        if f.read().strip() in PACKAGE_MANAGERS:
+                            return True
+                except OSError:
+                    continue
+        except OSError:
+            pass
+        return False
+
+    @staticmethod
+    def _sp_logged_in(run=subprocess.run):
+        """Who is logged in right now, as short texts ("root pts/0 (192.0.2.5)"), at most five."""
+        try:
+            out = run(["who"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True, timeout=2).stdout
+        except (OSError, subprocess.SubprocessError):
+            return []
+        people = []
+        for line in (out or "").splitlines():
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            ip = line[line.index("(") + 1:line.rindex(")")] if "(" in line and ")" in line else ""
+            people.append("%s %s%s" % (parts[0], parts[1], " (%s)" % ip if ip else ""))
+        return people[:5]
+
+    def _sp_stop_kind(self, system_stopping):
+        """Why the agent is being stopped: "shutdown" (the machine stops), "package" (a package manager works)
+        or "manual" (someone or something restarts the service)."""
+        if system_stopping:
+            return "shutdown"
+        return "package" if self._sp_package_manager_running() else "manual"
+
+    def _sp_note_start(self):
+        """Called once at start. A previous run that never wrote its clean-stop mark ended badly; a clean one may
+        still tell how it was stopped (see check_agent_restart)."""
+        prev = self._sp_load("agent_run.json")
+        self._sp_started = time.time()
+        self._sp_unclean_since = prev.get("started") if prev and prev.get("clean") is False else None
+        self._sp_prev_stop = prev if prev and prev.get("clean") is True and prev.get("stop_kind") else None
+        self._sp_save("agent_run.json", {"started": self._sp_started, "clean": False, "pid": os.getpid(),
+                                         "version": getattr(self, "agent_version", "")})
+
+    def _sp_mark_clean(self, kind=None, who=None):
+        run = self._sp_load("agent_run.json") or {}
+        rec = {"started": getattr(self, "_sp_started", time.time()), "clean": True,
+               "stopped": time.time(), "pid": os.getpid(), "version": run.get("version") or getattr(self, "agent_version", "")}
+        if kind:
+            rec["stop_kind"] = kind
+            rec["stop_who"] = list(who or [])
+        self._sp_save("agent_run.json", rec)
+
+    def _sp_restart_note(self, started):
+        """(status, message) for a clean stop that somebody should know about, or None: a restart by hand (WARNING) and
+        an upgrade by a package manager (INFO). A system shutdown is nothing special."""
+        prev = getattr(self, "_sp_prev_stop", None)
+        if not prev or not started or time.time() - started >= SHOW_CHANGE_FOR:
+            return None
+        kind = prev.get("stop_kind")
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(prev.get("stopped") or started))
+        if kind == "manual":
+            who = ", ".join(prev.get("stop_who") or []) or "nobody"
+            return ("WARNING", "The agent was stopped and started again by hand at %s (no package manager was running). "
+                    "Logged in at that moment: %s." % (when, who))
+        if kind == "package":
+            old, new = prev.get("version") or "?", getattr(self, "agent_version", "") or "?"
+            if old != new:
+                return ("INFO", "The agent was restarted by a package update at %s (version %s to %s)." % (when, old, new))
+            return ("INFO", "The agent was restarted by a package manager at %s (version %s)." % (when, new))
+        return None
+
+    @register_check(430)
+    def check_agent_restart(self):
+        if not self._sp_cfg("restart"):
+            return []
+        since = getattr(self, "_sp_unclean_since", None)
+        started = getattr(self, "_sp_started", None)
+        if since and started and time.time() - started < SHOW_CHANGE_FOR:
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(since))
+            extra = ""
+            try:
+                n = subprocess.run(["systemctl", "show", UNIT, "-p", "NRestarts", "--value"], stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, universal_newlines=True, timeout=5).stdout.strip()
+                if n.isdigit() and int(n) > 0:
+                    extra = " Automatic restarts by systemd since the service was started: %s." % n
+            except (OSError, subprocess.SubprocessError):
+                pass
+            msg = ("The agent that started at %s did not stop cleanly (crash, SIGKILL, watchdog or power loss).%s "
+                   "If it repeats, something is killing the agent." % (when, extra))
+            status = "WARNING"
+        elif self._sp_restart_note(started):
+            status, msg = self._sp_restart_note(started)
+        else:
+            msg, status = "The agent stops and starts cleanly.", "OK"
+        if self.should_report("selfprotect:restart", msg):
+            return [{"plugin": "agent_self_restart", "target": "stops", "status": status, "message": msg}]
+        return []
+
+
+    # ── A24 ──────────────────────────────────────────────────────────────────────
+    def _sp_note_loss(self, n):
+        """Called when the offline buffer overflowed: the oldest events are gone for good."""
+        st = self._sp_load("agent_loss.json")
+        st["lost"] = int(st.get("lost", 0)) + int(n)
+        st["last"] = time.time()
+        self._sp_save("agent_loss.json", st)
+
+    @register_check(440)
+    def check_agent_event_loss(self):
+        """Evidence that never reached the server: reported once the connection is back (a check only runs when the
+        agent is sending again), for a day, then the finding closes."""
+        if not self._sp_cfg("event_loss"):
+            return []
+        st = self._sp_load("agent_loss.json")
+        lost, last = int(st.get("lost", 0)), float(st.get("last", 0))
+        if lost and time.time() - last < SHOW_CHANGE_FOR:
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(last))
+            msg = ("The agent could not reach the server and dropped %d event(s) (the offline buffer holds only %d); "
+                   "last loss at %s. Evidence from that period is missing." % (lost, self.max_pending_events, when))
+            status = "WARNING"
+        else:
+            if lost:
+                self._sp_save("agent_loss.json", {})
+            msg, status = "No events were lost while the server was unreachable.", "OK"
+        if self.should_report("selfprotect:event_loss", msg):
+            return [{"plugin": "agent_event_loss", "target": "events", "status": status, "message": msg}]
+        return []
