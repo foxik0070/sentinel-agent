@@ -1,0 +1,14 @@
+# Installed and enabled by the package (see checks/dnf_root.py).
+[Unit]
+Description=Sentinel agent update check socket
+
+[Socket]
+ListenStream=/run/sentinel-agent-updates.sock
+SocketUser=sentinel-agent
+SocketMode=0600
+Accept=yes
+# The second one only answers "busy".
+MaxConnections=2
+
+[Install]
+WantedBy=sockets.target

@@ -1,0 +1,13 @@
+[Unit]
+Description=Sentinel agent decoy helper socket
+
+[Socket]
+ListenStream=/run/sentinel-agent-decoy.sock
+SocketUser=root
+SocketGroup=sentinel-helper-clients
+SocketMode=0660
+Accept=yes
+MaxConnections=2
+
+[Install]
+WantedBy=sockets.target

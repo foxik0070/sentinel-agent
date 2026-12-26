@@ -1,0 +1,14 @@
+# The root operations that change something (see root_helper.py): reactions and the decoy file.
+[Unit]
+Description=Sentinel agent action helper socket
+
+[Socket]
+ListenStream=/run/sentinel-agent-act.sock
+SocketUser=sentinel-agent
+SocketGroup=root
+SocketMode=0600
+Accept=yes
+MaxConnections=2
+
+[Install]
+WantedBy=sockets.target

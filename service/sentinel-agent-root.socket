@@ -1,0 +1,16 @@
+# Installed and enabled by the package (see root_helper.py).
+[Unit]
+Description=Sentinel agent root helper socket
+
+[Socket]
+ListenStream=/run/sentinel-agent-root.sock
+SocketUser=sentinel-agent
+# Group-readable on purpose: other trusted local services (see root_helper.TRUSTED_GROUP) connect too; the root
+# helper itself still checks who is actually on the other end (SO_PEERCRED), this only lets them reach the socket.
+SocketGroup=sentinel-helper-clients
+SocketMode=0660
+Accept=yes
+MaxConnections=8
+
+[Install]
+WantedBy=sockets.target
