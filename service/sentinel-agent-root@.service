@@ -1,0 +1,33 @@
+# One process per request, without any network (see root_helper.py).
+[Unit]
+Description=Sentinel agent root helper
+# One instance per request: a failed one must not stay around for good (the journal keeps what happened).
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/usr/bin/python3 -E -B /opt/sentinel-agent/root_helper.py
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+RuntimeMaxSec=180
+# The cursor of the SUID scan of network file systems (checks/netsuid.py), the only thing this unit writes.
+StateDirectory=sentinel-agent-netsuid
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+IPAddressDeny=any
+MemoryMax=128M
+TasksMax=32

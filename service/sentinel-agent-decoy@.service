@@ -1,0 +1,32 @@
+# One process per request. Unlike the read helper it may write: /root (the decoy file only)
+# and root's own directory /var/lib/sentinel-agent-root. Still without any network.
+[Unit]
+Description=Sentinel agent decoy helper (for reporters without root)
+# One instance per request: a failed one must not stay around for good (the journal keeps what happened).
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/usr/bin/python3 -E -B /opt/sentinel-agent/root_helper.py --decoy
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+RuntimeMaxSec=180
+NoNewPrivileges=yes
+ProtectSystem=full
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+ProtectHostname=yes
+ProtectKernelLogs=yes
+SystemCallFilter=@system-service
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+IPAddressDeny=any
+MemoryMax=256M
+TasksMax=64
