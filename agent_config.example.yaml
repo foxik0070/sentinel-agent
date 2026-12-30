@@ -1,0 +1,40 @@
+# Sentinel Agent - example configuration.
+# Copy to /etc/sentinel/agent_config.yaml, fill in the two values of sentinel_api and check it:
+#   sudo install -m 640 -g sentinel-agent /opt/sentinel-agent/agent_config.example.yaml /etc/sentinel/agent_config.yaml
+#   python3 /opt/sentinel-agent/sentinel_agent.py --check-config      (as root)
+# Every setting is described in REFERENCE.md. Nothing that bans, locks or ends anything is switched on here.
+
+sentinel_api:
+  url: https://sentinel.example.org   # the Sentinel server
+  token: CHANGE_ME                    # its agent token (Sentinel: Settings)
+  # hostname: myserver                # name shown in Sentinel; the machine's name when left out
+  # ca_bundle: /etc/sentinel/ca.pem   # for a server with a certificate of an own authority
+
+intervals:
+  metrics_push_sec: 60
+
+checks:
+  # services:                         # systemd units to watch
+  #   - name: nginx
+  #     severity: CRITICAL
+  #     expect: active                # report also a stopped unit, not only a failed one
+  # mounts:
+  #   - path: /mnt/data
+  storage:
+    enabled: true
+    paths: [/]
+    warn_percent: 85
+    crit_percent: 95
+  memory:
+    enabled: true
+  system:
+    monitor_time_sync: true
+    monitor_global_systemd: true
+  network:
+    monitor_dns: true
+  security:
+    monitor_root_logins: true
+    monitor_ports: true
+    check_system_updates: true
+    scan_cves: true
+    monitor_suspicious: true
