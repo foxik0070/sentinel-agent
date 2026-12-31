@@ -1,0 +1,6 @@
+# Lint for mistakes only: unused imports and names, undefined names, syntax. No style rules.
+# ruff has no py36 target; what 3.6 cannot run is found by tests/test_python36_compat.py.
+target-version = "py37"
+
+[lint]
+select = ["E9", "F"]
