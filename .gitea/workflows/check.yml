@@ -1,0 +1,55 @@
+name: check
+
+# Syntax only (Python, shell, JavaScript, YAML). Builds and deploys nothing.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # The runner executes jobs directly on its host; use its own python3 in a throwaway venv.
+      - name: Python environment
+        run: |
+          python3 -m venv --clear "$RUNNER_TEMP/venv"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - name: Python
+        run: |
+          git ls-files '*.py' | python -c 'import sys, ast, tokenize
+          bad = 0
+          for name in sys.stdin.read().splitlines():
+              try:
+                  with tokenize.open(name) as f:
+                      ast.parse(f.read(), name)
+              except (SyntaxError, UnicodeDecodeError) as e:
+                  print(name, e); bad = 1
+          sys.exit(bad)'
+      - name: Shell
+        run: |
+          rc=0
+          for f in $(git ls-files '*.sh'); do bash -n "$f" || rc=1; done
+          exit $rc
+      - name: JavaScript
+        run: |
+          command -v node >/dev/null || { echo "node is not available, skipped"; exit 0; }
+          rc=0
+          for f in $(git ls-files '*.js' | grep -v -E '\.min\.js$|/vendor/'); do node --check "$f" || rc=1; done
+          exit $rc
+      - name: YAML
+        run: |
+          pip install -q pyyaml
+          git ls-files '*.yml' '*.yaml' | python -c 'import sys, yaml
+          class L(yaml.SafeLoader): pass
+          L.add_multi_constructor("", lambda loader, suffix, node: None)
+          L.add_multi_constructor("tag:yaml.org,2002:python/", lambda loader, suffix, node: None)
+          bad = 0
+          for name in sys.stdin.read().splitlines():
+              try:
+                  with open(name, encoding="utf-8") as f:
+                      list(yaml.load_all(f, L))
+              except yaml.YAMLError as e:
+                  print(name, str(e)[:200]); bad = 1
+          sys.exit(bad)'

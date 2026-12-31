@@ -1,0 +1,5 @@
+# Runtime dependencies for the Sentinel Agent.
+# The package depends on the libraries of the distribution (RHEL 8 has requests 2.20 and PyYAML 3.12); this file is for
+# development and tests.
+requests>=2.20,<3
+PyYAML>=3.12,<7

@@ -1,0 +1,34 @@
+# One process per request. Unlike the read helper it may write: /root (the decoy file only)
+# and root's own directory /var/lib/sentinel-agent-root. Still without any network.
+[Unit]
+Description=Sentinel agent decoy helper (for reporters without root)
+# One instance per request: a failed one must not stay around for good (the journal keeps what happened).
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/usr/bin/python3 -E -B /opt/sentinel-agent/root_helper.py --decoy
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+RuntimeMaxSec=180
+NoNewPrivileges=yes
+ProtectSystem=full
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+ProtectHostname=yes
+ProtectKernelLogs=yes
+# No intervention loads modules, reboots, sets the clock, makes device nodes or touches the hardware.
+CapabilityBoundingSet=~CAP_SYS_MODULE CAP_SYS_BOOT CAP_SYS_TIME CAP_SYS_RAWIO CAP_MKNOD CAP_SYS_CHROOT CAP_SYS_PACCT CAP_WAKE_ALARM CAP_BLOCK_SUSPEND CAP_MAC_ADMIN CAP_MAC_OVERRIDE CAP_SETFCAP CAP_SETPCAP
+SystemCallFilter=@system-service
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+IPAddressDeny=any
+MemoryMax=256M
+TasksMax=64
