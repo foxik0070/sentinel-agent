@@ -1,0 +1,43 @@
+# One process per connection (the agent: per check cycle), without any network (see root_helper.py).
+[Unit]
+Description=Sentinel agent root helper
+# One instance per connection: a failed one must not stay around for good (the journal keeps what happened).
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/usr/bin/python3 -E -B /opt/sentinel-agent/root_helper.py
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+# Started again and again: only what goes wrong and what the helper itself says belongs in the journal.
+LogLevelMax=notice
+SyslogLevel=notice
+RuntimeMaxSec=180
+# The cursor of the SUID scan of network file systems (checks/netsuid.py), the only thing this unit writes.
+StateDirectory=sentinel-agent-netsuid
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+# What reading needs: any file, other processes' links, the firewall, audit rules, the kernel log and disk health
+# (SMART needs the last two), and another uid for `sudo -l`, which reads its rules under one. Direct calls to change files
+# of others, load modules, mount or reboot are refused; this limits mistakes, not somebody who runs code here as root.
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SETUID CAP_SETGID CAP_SYS_PTRACE CAP_NET_ADMIN CAP_NET_RAW CAP_AUDIT_CONTROL CAP_SYSLOG CAP_SYS_RAWIO CAP_SYS_ADMIN
+# syslog: dmesg in a container without /dev/kmsg. A refused call returns an error instead of ending the process.
+SystemCallFilter=@system-service syslog
+SystemCallErrorNumber=EPERM
+IPAddressDeny=any
+MemoryMax=128M
+TasksMax=32
