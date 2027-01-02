@@ -1,0 +1,40 @@
+# The package update check as root (RHEL, see checks/dnf_root.py): it needs the network and much more memory than the
+# other operations, so it is not part of the read helper.
+[Unit]
+Description=Sentinel agent update check
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/usr/bin/python3 -E -B /opt/sentinel-agent/root_helper.py --updates
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+RuntimeMaxSec=900
+# Everything dnf writes (metadata, logs, locks) goes here; the rest of the file system is read-only for it.
+CacheDirectory=sentinel-agent-dnf
+CacheDirectoryMode=0700
+# Behind everything else on the host, and first to go when memory runs out. dnf needs up to about 1 GB with EPEL.
+Nice=19
+IOSchedulingClass=idle
+CPUWeight=20
+IOWeight=20
+CPUQuota=100%
+MemoryMax=1536M
+TasksMax=64
+OOMScoreAdjust=500
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
